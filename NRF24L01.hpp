@@ -4,7 +4,8 @@
 /* === MODULE MANIFEST V2 ===
 module_description: Polling NRF24L01 transceiver with LibXR topic transport
 constructor_args:
-  - config: NRF24L01::Config{}
+  - config:
+      expr: NRF24L01::Config{}
 template_args: []
 required_hardware:
   - spi_nrf24l01
