@@ -89,9 +89,9 @@ NRF24L01(LibXR::SPI& spi, LibXR::GPIO& csn, LibXR::GPIO& ce,
 | `task_stack_depth` | `1536` | 工作线程栈深度（字节），须 `> 0` / Worker thread stack depth (bytes), must be `> 0` |
 | `thread_priority` | `LibXR::Thread::Priority::MEDIUM` | 工作线程优先级 / Worker thread priority |
 
-构造函数会校验参数、创建三个 Topic、注册 `tx_topic` 回调并将请求转发至内部队列，最后启动名为 `"nrf24l01"` 的工作线程；SPI/GPIO 配置与芯片初始化均在工作线程中执行，因此构造过程不会阻塞启动流程。
+构造函数会通过 `REQUIRE` 校验参数、创建三个 Topic、注册 `tx_topic` 回调并将请求转发至内部 `SlotPool`，最后通过 `thread_.Create<NRF24L01*>()` 启动名为 `"nrf24l01"` 的工作线程；SPI/GPIO 配置与芯片初始化均在工作线程中执行，因此构造过程不会阻塞启动流程。
 
-The constructor validates parameters, creates the three Topics, registers the `tx_topic` callback feeding the internal queue, and starts the `"nrf24l01"` worker thread. SPI/GPIO configuration and chip initialization execute inside the worker thread so construction never blocks startup.
+The constructor validates parameters with `REQUIRE`, creates the three Topics, registers the `tx_topic` callback feeding the internal `SlotPool`, and starts the `"nrf24l01"` worker thread via `thread_.Create<NRF24L01*>()`. SPI/GPIO configuration and chip initialization execute inside the worker thread so construction never blocks startup.
 
 ---
 
@@ -212,6 +212,6 @@ nrf24l01_0.TxTopic().Publish(req);
 - **Lifetime and multi-instance**: The module is non-copyable/non-movable and must have static lifetime. Multiple instances require distinct SPI/GPIO bindings and unique `tx_topic_name`, `rx_topic_name`, and `status_topic_name` values (invalid startup parameters are enforced with `REQUIRE` in every build type).
 - **Power and RF pairing**: Power the radio from a clean 3.3 V rail with local decoupling (e.g., 10 uF + 100 nF) for TX current spikes, and ensure both peers match `rf_channel`, `data_rate`, `payload_mode`, **1-byte CRC**, **Pipe 0 Auto-ACK**, and their paired `tx_address`/`rx_address`.
 
-如果无法上线或收发失败，请依次检查：3.3 V 供电与共地、MOSI/MISO/SCK/CSN/CE 接线方向、SPI 驱动缓冲是否 `>= 33` 字节且位于 DMA 内存、通过 `status_topic` 观察 `DriverError`（`SPI` / `INVALID_DEVICE_STATUS` / `MAX_RETRIES`），以及对端频道、速率、载荷模式和地址是否一致。
+如果无法上线或收发失败，请依次检查：3.3 V 供电与共地、MOSI/MISO/SCK/CSN/CE 接线方向、SPI 驱动缓冲是否 `>= 33` 字节且位于 DMA 内存、通过 `status_topic` 观察 `DriverError`（`SPI` / `INVALID_DEVICE_STATUS` / `MAX_RETRIES`）与 `libxr_error` / `TxDropped()`，以及对端频道、速率、载荷模式、1 字节 CRC、Pipe 0 Auto-ACK 和地址是否一致。
 
-If the radio stays offline or drops packets, check in this order: 3.3 V supply and common ground, MOSI/MISO/SCK/CSN/CE wiring, SPI driver buffer size (`>= 33` bytes) and DMA placement, `DriverError` reported on `status_topic` (`SPI` / `INVALID_DEVICE_STATUS` / `MAX_RETRIES`), and matching channel, data rate, payload mode, and addresses on the peer.
+If the radio stays offline or drops packets, check in this order: 3.3 V supply and common ground, MOSI/MISO/SCK/CSN/CE wiring, SPI driver buffer size (`>= 33` bytes) and DMA placement, `DriverError` (`SPI` / `INVALID_DEVICE_STATUS` / `MAX_RETRIES`), `libxr_error`, and `TxDropped()` on `status_topic`, and matching channel, data rate, payload mode, 1-byte CRC, Pipe 0 Auto-ACK, and addresses on the peer.
