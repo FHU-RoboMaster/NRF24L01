@@ -2,15 +2,34 @@
 
 ## 1. 模块作用 / Purpose
 
-`NRF24L01` 是单头文件（`NRF24L01.hpp`）的 2.4 GHz 无线收发模块。模块在构造时创建 TX、RX 和 Status 三个 `LibXR::Topic` 并启动独立工作线程，由工作线程独占 SPI 与 `CSN`/`CE` 引脚完成芯片初始化、周期寄存器校验、离线自动恢复、轮询接收与按需发送。
+`NRF24L01` 是一个面向 XRobot / LibXR 的单头文件（`NRF24L01.hpp`）2.4 GHz 无线收发模块。模块在构造时创建 TX、RX 和 Status 三个 `LibXR::Topic`，并在独立工作线程中独占 SPI 总线与 `CSN`/`CE` 引脚，完成芯片初始化、周期寄存器校验、离线自动恢复、轮询接收与按需发送。
 
-`NRF24L01` is a header-only (`NRF24L01.hpp`) 2.4 GHz wireless transceiver module. On construction it creates three `LibXR::Topic` channels (TX, RX, and Status) and spawns a dedicated worker thread that exclusively owns the SPI bus and `CSN`/`CE` GPIOs to handle chip initialization, periodic register verification, offline recovery, RX polling, and on-demand TX.
+`NRF24L01` is a header-only (`NRF24L01.hpp`) 2.4 GHz wireless transceiver module for XRobot / LibXR. On construction it creates three `LibXR::Topic` channels (TX, RX, and Status) and spawns a dedicated worker thread with exclusive ownership of the SPI bus and `CSN`/`CE` GPIOs to manage chip initialization, periodic register verification, offline recovery, RX polling, and on-demand TX.
 
-模块实例与传入的 `spi`、`csn`、`ce` 必须在工作线程运行期间保持有效且由本实例独占。工作线程是 SPI、CSN、CE、在线状态及统计计数的唯一写入者；外部线程可通过 `IsOnline()` 和 `LastError()` 原子读取快照。
+模块实例与绑定的 `spi`、`csn`、`ce` 必须在工作线程运行期间保持有效且由本实例独占。工作线程是 SPI、CSN、CE、在线状态及统计字段的唯一写入者；外部线程可通过 `IsOnline()` 和 `LastError()` 原子读取当前快照。
 
-The module instance and bound `spi`, `csn`, and `ce` references must outlive the worker thread and stay exclusively owned by this instance. The worker thread is the sole writer of SPI, CSN, CE, online state, and counters; other threads may read snapshots atomically through `IsOnline()` and `LastError()`.
+The module instance and bound `spi`, `csn`, and `ce` references must outlive the worker thread and remain exclusively owned by this instance. The worker thread is the sole writer of SPI, CSN, CE, online state, and counters; other threads may read snapshots atomically through `IsOnline()` and `LastError()`.
 
-## 2. 构造接口 / Constructor
+---
+
+## 2. 射频参数与工作模式 / Radio Modes and Runtime Behavior
+
+| 特性 / Feature | 支持范围 / Supported Options | 说明 / Notes |
+| --- | --- | --- |
+| 工作频段 / RF channel | `rf_channel`: `0..125` | 载波频率 `2400 + rf_channel` MHz / Carrier `2400 + rf_channel` MHz |
+| 空中速率 / Air data rate | `KBPS_250` / `MBPS_1` / `MBPS_2` | 对应 `RF_SETUP` 速率位 / Encoded into `RF_SETUP` |
+| 发射功率 / Output power | `NEG_18_DBM` / `NEG_12_DBM` / `NEG_6_DBM` / `ZERO_DBM` | `-18` 至 `0 dBm` / `-18` to `0 dBm` |
+| 载荷模式 / Payload mode | `FIXED_32` / `DYNAMIC` | 固定 32 字节，或 1..32 字节动态载荷（自动支持旧版 `ACTIVATE 0x73`）/ Fixed 32 B or 1..32 B dynamic payload (handles legacy `ACTIVATE 0x73`) |
+| 自动应答与重传 / Auto-ACK & Retries | `EN_AA = 0x01`, Pipe 0, 5 字节地址 | `retransmit_delay_us` 钳位 `250..4000` us，`retransmit_count` 钳位 `0..15` / Clamped to `250..4000` us and `0..15` retries |
+| SPI 接口 / SPI bus | Mode 0 (CPOL=0, CPHA=0), MSB first, `<= 10 MHz` | 轮询收发，不使用 IRQ 引脚 / Polled in worker thread; no IRQ pin required |
+
+默认运行时芯片驻留在 PRX 接收态：工作线程每个周期先轮询 RX FIFO，有数据时发布 `RxFrame`；随后从 TX 队列取出一条 `TxRequest`，短暂切换至 PTX 发送并等待 `TX_DS` 或 `MAX_RT`（按 `EffectiveTxTimeoutMs()` 计算有效超时），完成后恢复 PRX。若 SPI 传输失败、芯片 `STATUS` 异常（如 `0xFF` 或 `MAX_RT` 与 `TX_DS` 同时置位）或周期寄存器回读不匹配，模块切入离线态并按 `recovery_period_ms` 自动重新初始化。
+
+By default the radio stays in PRX mode. On each loop iteration the worker thread polls the RX FIFO and publishes any `RxFrame`, then pops one `TxRequest`, switches briefly to PTX until `TX_DS`, `MAX_RT`, or `EffectiveTxTimeoutMs()` expires, and returns to PRX. On an SPI error, invalid chip `STATUS` (such as `0xFF` or simultaneous `MAX_RT` and `TX_DS`), or register readback mismatch, the module transitions offline and retries initialization every `recovery_period_ms`.
+
+---
+
+## 3. 构造接口 / Constructor
 
 ```cpp
 NRF24L01(LibXR::SPI& spi, LibXR::GPIO& csn, LibXR::GPIO& ce,
@@ -35,42 +54,93 @@ NRF24L01(LibXR::SPI& spi, LibXR::GPIO& csn, LibXR::GPIO& ce,
                                .thread_priority = LibXR::Thread::Priority::MEDIUM});
 ```
 
-依赖参数（由 BSP 通过 `XR_REGISTER` 提供，无默认值）/ Dependency parameters (provided by the BSP via `XR_REGISTER`, no defaults):
+### 依赖参数 / Dependencies
 
-- `spi` (`LibXR::SPI&`)：独占 SPI 总线对象，由模块配置为 SPI Mode 0、上限 10 MHz / Exclusively owned SPI bus configured by the module to SPI Mode 0 up to 10 MHz.
-- `csn` (`LibXR::GPIO&`)：低电平有效片选引脚（`CSN`），由模块配置为推挽输出 / Active-low chip-select pin (`CSN`), configured as push-pull output.
-- `ce` (`LibXR::GPIO&`)：射频使能引脚（`CE`），由模块配置为推挽输出 / Chip-enable pin (`CE`), configured as push-pull output.
+- `spi` (`LibXR::SPI&`)：独占 SPI 总线对象，工作线程初始化时配置为 Mode 0、上限 10 MHz。
+- `csn` (`LibXR::GPIO&`)：低电平有效片选引脚（`CSN`），配置为无上下拉推挽输出。
+- `ce` (`LibXR::GPIO&`)：射频使能引脚（`CE`），配置为无上下拉推挽输出。
 
-配置参数（`NRF24L01::Param`）/ Configuration parameters (`NRF24L01::Param`):
+- `spi` (`LibXR::SPI&`): Exclusively owned SPI bus, configured by the worker thread to Mode 0 up to 10 MHz.
+- `csn` (`LibXR::GPIO&`): Active-low chip-select pin (`CSN`), configured as push-pull output with no pull.
+- `ce` (`LibXR::GPIO&`): Chip-enable pin (`CE`), configured as push-pull output with no pull.
 
-- `tx_address` / `rx_address`（默认 `{0x11, 0x22, 0x33, 0x44, 0x55}`）：5 字节发送与接收地址 / 5-byte TX and RX radio addresses.
-- `rf_channel`（默认 `2`）：射频频道号（`0..125`，对应 `2400 + rf_channel` MHz）/ RF channel index (`0..125`, `2400 + rf_channel` MHz).
-- `data_rate`（默认 `MBPS_2`）：空中速率（`KBPS_250`、`MBPS_1`、`MBPS_2`）/ Air data rate.
-- `output_power`（默认 `ZERO_DBM`）：发射功率（`NEG_18_DBM`、`NEG_12_DBM`、`NEG_6_DBM`、`ZERO_DBM`）/ RF output power.
-- `retransmit_delay_us` / `retransmit_count`（默认 `250` / `3`）：自动重传间隔（微秒，钳位 `250..4000`）与次数（钳位 `0..15`）/ Auto-retransmit delay (`250..4000` us) and retry count (`0..15`).
-- `payload_mode`（默认 `FIXED_32`）：固定 32 字节载荷（`FIXED_32`）或动态载荷（`DYNAMIC`）/ Fixed 32-byte or dynamic payload mode.
-- `tx_topic_name` / `rx_topic_name` / `status_topic_name`（默认 `"nrf24l01_tx"` / `"nrf24l01_rx"` / `"nrf24l01_status"`）：三个 Topic 名称，必须非空且在实例间唯一 / Topic names, must be non-empty and unique per instance.
-- `spi_timeout_ms` / `tx_timeout_ms`（默认 `10` / `10`）：SPI 阻塞传输超时与无线发送最小超时（毫秒，必须大于零）/ SPI transfer timeout and minimum RF TX timeout in ms (must be > 0).
-- `recovery_period_ms`（默认 `100`）：离线恢复重试周期（毫秒，必须大于零）/ Offline recovery retry period in ms (must be > 0).
-- `heartbeat_period_ms`（默认 `1000`）：在线心跳上报周期（毫秒，`0` 表示关闭）/ Online heartbeat period in ms (`0` disables).
-- `health_check_period_ms`（默认 `1000`）：寄存器回读校验周期（毫秒，`0` 按 `1000` 处理）/ Register readback health-check period in ms (`0` defaults to `1000`).
-- `worker_period_ms`（默认 `1`）：工作线程轮询间隔（毫秒，必须大于零）/ Worker loop sleep interval in ms (must be > 0).
-- `task_stack_depth`（默认 `1536`）：工作线程栈深（字节，必须大于零）/ Worker thread stack depth in bytes (must be > 0).
-- `thread_priority`（默认 `LibXR::Thread::Priority::MEDIUM`）：工作线程优先级 / Worker thread priority.
+### 配置参数 / Configuration (`NRF24L01::Param`)
 
-## 3. Topic
+| 字段 / Field | 默认值 / Default | 说明 / Description |
+| --- | --- | --- |
+| `tx_address` | `{0x11, 0x22, 0x33, 0x44, 0x55}` | 5 字节发送地址（发送时同时写入 `TX_ADDR` 与 `RX_ADDR_P0` 以接收 Auto-ACK）/ 5-byte TX address (also loaded into `RX_ADDR_P0` during PTX for Auto-ACK) |
+| `rx_address` | `{0x11, 0x22, 0x33, 0x44, 0x55}` | 5 字节接收地址（PRX 状态下写入 `RX_ADDR_P0`）/ 5-byte RX address (loaded into `RX_ADDR_P0` in PRX) |
+| `rf_channel` | `2` | 射频频道号，须满足 `<= 125` / RF channel index, must be `<= 125` |
+| `data_rate` | `DataRate::MBPS_2` | 空中通信速率 / Air data rate |
+| `output_power` | `OutputPower::ZERO_DBM` | 发射功率 / RF transmit output power |
+| `retransmit_delay_us` | `250` | 自动重传间隔（us，硬件编码钳位至 `250..4000`）/ Auto-retransmit delay in us (clamped to `250..4000`) |
+| `retransmit_count` | `3` | 自动重传次数（硬件编码钳位至 `0..15`）/ Auto-retransmit count (clamped to `0..15`) |
+| `payload_mode` | `PayloadMode::FIXED_32` | 载荷长度模式（固定 32 字节或动态载荷）/ Payload width mode (`FIXED_32` or `DYNAMIC`) |
+| `tx_topic_name` | `"nrf24l01_tx"` | 发送请求 Topic 名称，须非空且实例唯一 / TX request Topic name; non-empty and unique per instance |
+| `rx_topic_name` | `"nrf24l01_rx"` | 接收帧 Topic 名称，须非空且实例唯一 / RX frame Topic name; non-empty and unique per instance |
+| `status_topic_name` | `"nrf24l01_status"` | 状态上报 Topic 名称，须非空且实例唯一 / Status report Topic name; non-empty and unique per instance |
+| `spi_timeout_ms` | `10` | SPI 阻塞传输超时（ms），须 `> 0` / SPI blocking transfer timeout (ms), must be `> 0` |
+| `tx_timeout_ms` | `10` | 无线发送最小等待超时（ms），须 `> 0` / Minimum RF TX wait timeout (ms), must be `> 0` |
+| `recovery_period_ms` | `100` | 离线自动重初始化周期（ms），须 `> 0` / Offline recovery retry period (ms), must be `> 0` |
+| `heartbeat_period_ms` | `1000` | 在线心跳发布周期（ms），`0` 表示关闭 / Online heartbeat period (ms); `0` disables |
+| `health_check_period_ms` | `1000` | 寄存器回读健康检查周期（ms），`0` 按 `1000` 处理 / Register readback health-check period (ms); `0` defaults to `1000` |
+| `worker_period_ms` | `1` | 工作线程休眠周期（ms），须 `> 0` / Worker thread loop sleep period (ms), must be `> 0` |
+| `task_stack_depth` | `1536` | 工作线程栈深度（字节），须 `> 0` / Worker thread stack depth (bytes), must be `> 0` |
+| `thread_priority` | `LibXR::Thread::Priority::MEDIUM` | 工作线程优先级 / Worker thread priority |
 
-| Topic | 方向 / Direction | 类型 / Type | 含义 / Meaning |
-| --- | --- | --- | --- |
-| `param.tx_topic_name`（默认 `nrf24l01_tx`） | 订阅 / Subscribe | `NRF24L01::TxRequest` | 应用向模块提交的待发送载荷（`request_id`、`length`、`data[32]`）/ Outgoing TX payload submitted by the application |
-| `param.rx_topic_name`（默认 `nrf24l01_rx`） | 发布 / Publish | `NRF24L01::RxFrame` | 接收到的无线帧（`sequence`、`length`、`data[32]`）/ Received RF frame |
-| `param.status_topic_name`（默认 `nrf24l01_status`） | 发布 / Publish | `NRF24L01::Status` | 初始化、收发结果、错误码、芯片状态与统计计数 / Init, TX/RX results, error codes, chip status, and counters |
+构造函数会校验参数、创建三个 Topic、注册 `tx_topic` 回调并将请求转发至内部队列，最后启动名为 `"nrf24l01"` 的工作线程；SPI/GPIO 配置与芯片初始化均在工作线程中执行，因此构造过程不会阻塞启动流程。
 
-`tx_topic` 通过 `LibXR::Topic::Callback` 转发至容量为 4 的 `LibXR::SPSCQueue<TxRequest>`，因此只允许**单一逻辑发布者**向该 Topic 发布请求。调用方应等待当前 `request_id` 对应的 `TX_SUCCEEDED`、`TX_FAILED`、`TX_REJECTED` 或 `NOT_READY` 状态后再发送下一帧，避免队列满导致丢包。`rx_topic` 与 `status_topic` 的回调运行在模块工作线程中，应尽快返回。
+The constructor validates parameters, creates the three Topics, registers the `tx_topic` callback feeding the internal queue, and starts the `"nrf24l01"` worker thread. SPI/GPIO configuration and chip initialization execute inside the worker thread so construction never blocks startup.
 
-`tx_topic` forwards publications through a `LibXR::Topic::Callback` into a 4-slot `LibXR::SPSCQueue<TxRequest>`, so only a **single logical publisher** may publish to it. Callers should wait for `TX_SUCCEEDED`, `TX_FAILED`, `TX_REJECTED`, or `NOT_READY` for the current `request_id` before sending the next frame to avoid queue overflow. Callbacks attached to `rx_topic` and `status_topic` execute in the worker thread and should return promptly.
+---
 
-## 4. 配置示例 / Configuration Example
+## 4. Topic 数据与事件 / Topic Data and Events
+
+| Topic | 方向 / Direction | 类型 / Type | 默认名 / Default | 内容 / Contents |
+| --- | --- | --- | --- | --- |
+| `tx_topic_name` | Subscribe | `NRF24L01::TxRequest` | `"nrf24l01_tx"` | `request_id`、`length` (`1..32`)、`data[32]` |
+| `rx_topic_name` | Publish | `NRF24L01::RxFrame` | `"nrf24l01_rx"` | `sequence`、`length` (`1..32`)、`data[32]` |
+| `status_topic_name` | Publish | `NRF24L01::Status` | `"nrf24l01_status"` | `event`、`error`、`libxr_error`、`chip_status`、`request_id`、`online` 及收发统计 / stats |
+
+### 状态事件与错误码 / Status Events and Error Codes
+
+- `NRF24L01::Event`：`INITIALIZED`、`INITIALIZATION_FAILED`、`RX_RECEIVED`、`RX_REJECTED`、`TX_SUCCEEDED`、`TX_FAILED`、`TX_REJECTED`、`NOT_READY`、`HEARTBEAT`。
+- `NRF24L01::DriverError`：`NONE`、`INIT_FAILED`、`SPI`、`INVALID_DEVICE_STATUS`、`INVALID_TX_LENGTH`、`INVALID_RX_WIDTH`、`MAX_RETRIES`、`TX_TIMEOUT`、`NOT_READY`。
+
+`tx_topic` 通过 `LibXR::Topic::Callback` 将发布的数据推入容量为 4（`TX_QUEUE_CAPACITY`）的 `LibXR::SPSCQueue<TxRequest>`，因此只允许**单一逻辑发布者**向该 Topic 发布请求。调用方应等待当前 `request_id` 对应的 `TX_SUCCEEDED`、`TX_FAILED`、`TX_REJECTED` 或 `NOT_READY` 事件后再提交下一帧，避免队列满时新帧被丢弃。`rx_topic` 与 `status_topic` 的订阅回调在工作线程中同步执行，应尽快返回。
+
+`tx_topic` forwards publications via `LibXR::Topic::Callback` into a 4-slot (`TX_QUEUE_CAPACITY`) `LibXR::SPSCQueue<TxRequest>`, so only a **single logical publisher** may publish to it. Callers should wait for `TX_SUCCEEDED`, `TX_FAILED`, `TX_REJECTED`, or `NOT_READY` for the active `request_id` before publishing the next frame to avoid dropping entries when the queue is full. Callbacks on `rx_topic` and `status_topic` execute synchronously in the worker thread and should return promptly.
+
+---
+
+## 5. 运行时接口与脱离硬件辅助函数 / Runtime API and Hardware-Free Helpers
+
+外部线程可通过以下成员函数访问 Topic 与状态快照：
+
+External threads can access Topics and atomic status snapshots through:
+
+- `TxTopic()` / `RxTopic()` / `StatusTopic()`：返回三个 `LibXR::Topic&` 引用 / Return references to the three `LibXR::Topic` objects.
+- `IsOnline()` / `LastError()`：无锁原子读取在线标志与最近错误码 / Lock-free atomic reads of online state and latest driver error.
+
+静态 `constexpr` 辅助函数可脱离硬件直接用于寄存器编码校验与单元测试：
+
+Static `constexpr` helpers support hardware-free unit testing and register verification:
+
+```cpp
+#include "NRF24L01.hpp"
+
+constexpr uint8_t rf_setup =
+    NRF24L01::BuildRfSetup(NRF24L01::DataRate::MBPS_2, NRF24L01::OutputPower::ZERO_DBM);
+constexpr uint8_t retr = NRF24L01::BuildRetransmit(250, 3);
+constexpr uint32_t timeout_ms = NRF24L01::EffectiveTxTimeoutMs(250, 3, 10);
+constexpr bool ok_status = NRF24L01::ValidStatus(0x0E);
+```
+
+---
+
+## 6. 配置示例 / Configuration Example
+
+### XRobot 1.0 (`User/xrobot.yaml`)
 
 ```yaml
 modules:
@@ -102,11 +172,41 @@ modules:
           thread_priority: LibXR::Thread::Priority::MEDIUM
 ```
 
-## 5. 依赖与硬件 / Dependencies and Hardware
+修改配置后在 BSP 根目录运行 `xrobot gen` 重新生成 `User/xrobot_main.hpp`。
 
-- 依赖 / Dependencies：仅依赖 `LibXR`（`depends: []`）/ `LibXR` only (`depends: []`).
-- 硬件要求 / Hardware requirements：
-  - BSP 须先完成 LibXR 时间基准（`Timebase`）与线程平台（`PlatformInit`）初始化 / The BSP must initialize LibXR `Timebase` and threading (`PlatformInit`) before constructing `NRF24L01`.
-  - BSP 须注册一个独占的 `LibXR::SPI` 以及两路 `LibXR::GPIO`（`CSN`、`CE`），例如 `XR_REGISTER(spi_nrf24l01, LibXR::SPI)`、`XR_REGISTER(nrf24l01_csn, LibXR::GPIO)`、`XR_REGISTER(nrf24l01_ce, LibXR::GPIO)` / The BSP must register one exclusive `LibXR::SPI` and two `LibXR::GPIO` objects (`CSN` and `CE`).
-  - SPI 驱动收发缓冲区容量需至少为 33 字节（1 字节命令 + 32 字节最大载荷），满足平台 DMA 内存与缓存对齐要求；芯片运行在 SPI Mode 0、MSB first、最高 10 MHz，不使用 IRQ 引脚 / The SPI driver RX/TX buffers must hold at least 33 bytes (1-byte command + 32-byte payload) and satisfy platform DMA/cache alignment; the chip operates in SPI Mode 0, MSB first, up to 10 MHz, without an IRQ pin.
-  - 使用 `xrobot gen` 生成 `User/xrobot_main.hpp`（不要使用已废弃的旧版 `xrobot_gen_main`）/ Generate `User/xrobot_main.hpp` with `xrobot gen`.
+After editing the configuration, run `xrobot gen` in the BSP root to regenerate `User/xrobot_main.hpp`.
+
+### 直接 C++ 构造与收发 / Direct C++ Instantiation and Usage
+
+```cpp
+#include "NRF24L01.hpp"
+
+static NRF24L01 nrf24l01_0(spi_nrf24l01, nrf24l01_csn, nrf24l01_ce);
+
+// 发送一帧 / Publish one TX request
+NRF24L01::TxRequest req{};
+req.request_id = 1;
+req.length = 4;
+req.data = {0xAA, 0x55, 0x01, 0x02};
+nrf24l01_0.TxTopic().Publish(req);
+```
+
+---
+
+## 7. 依赖与硬件要求 / Dependencies and Hardware Requirements
+
+- **XRobot 模块依赖**：无（`depends: []`）。
+- **LibXR 服务依赖**：BSP 必须先初始化 `LibXR::Timebase` 与线程平台（`LibXR::PlatformInit()`），并通过 `XR_REGISTER` 注册一路独占的 `LibXR::SPI` 和两路 `LibXR::GPIO`（`CSN`、`CE`）。
+- **SPI 缓冲区与 DMA**：单次 SPI 事务最长 33 字节（1 字节命令 + 32 字节载荷），BSP 的 SPI 驱动收发缓冲区容量不得小于 33 字节，并须位于 DMA 可访问内存且满足缓存对齐与维护要求（如 STM32H7 32 字节对齐）。
+- **生命期与多实例约束**：模块实例不可拷贝/移动，须具有静态生命期；部署多个实例时须分别绑定独立的 SPI/GPIO 并配置互异的 `tx_topic_name`、`rx_topic_name`、`status_topic_name`。
+- **电源与射频布线**：NRF24L01 仅支持 3.3 V 供电，发射瞬态电流较大，建议在模块 VCC/GND 就近并联去耦电容（例如 10 uF + 100 nF），并确保收发两端 `rf_channel`、`data_rate`、`payload_mode` 以及交叉/对称的 `tx_address`/`rx_address` 一致。
+
+- **XRobot module dependencies**: None (`depends: []`).
+- **LibXR runtime dependencies**: The BSP must initialize `LibXR::Timebase` and threading (`LibXR::PlatformInit()`) first, and register one exclusive `LibXR::SPI` and two `LibXR::GPIO` objects (`CSN` and `CE`) with `XR_REGISTER`.
+- **SPI buffer and DMA**: Each SPI transaction transfers up to 33 bytes (1-byte command + 32-byte payload). The BSP SPI driver's RX/TX buffers must hold at least 33 bytes in DMA-accessible memory with platform cache alignment (e.g., 32-byte aligned on STM32H7).
+- **Lifetime and multi-instance**: The module is non-copyable/non-movable and must have static lifetime. Multiple instances require distinct SPI/GPIO bindings and unique `tx_topic_name`, `rx_topic_name`, and `status_topic_name` values.
+- **Power and RF pairing**: Power the radio from a clean 3.3 V rail with local decoupling (e.g., 10 uF + 100 nF) for TX current spikes, and ensure both peers match `rf_channel`, `data_rate`, `payload_mode`, and their paired `tx_address`/`rx_address`.
+
+如果无法上线或收发失败，请依次检查：3.3 V 供电与共地、MOSI/MISO/SCK/CSN/CE 接线方向、SPI 驱动缓冲是否 `>= 33` 字节且位于 DMA 内存、通过 `status_topic` 观察 `DriverError`（`SPI` / `INVALID_DEVICE_STATUS` / `MAX_RETRIES`），以及对端频道、速率、载荷模式和地址是否一致。
+
+If the radio stays offline or drops packets, check in this order: 3.3 V supply and common ground, MOSI/MISO/SCK/CSN/CE wiring, SPI driver buffer size (`>= 33` bytes) and DMA placement, `DriverError` reported on `status_topic` (`SPI` / `INVALID_DEVICE_STATUS` / `MAX_RETRIES`), and matching channel, data rate, payload mode, and addresses on the peer.
