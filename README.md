@@ -66,9 +66,9 @@ NRF24L01(LibXR::SPI& spi, LibXR::GPIO& csn, LibXR::GPIO& ce,
 | `param.rx_topic_name`（默认 `nrf24l01_rx`） | 发布 / Publish | `NRF24L01::RxFrame` | 接收到的无线帧（`sequence`、`length`、`data[32]`）/ Received RF frame |
 | `param.status_topic_name`（默认 `nrf24l01_status`） | 发布 / Publish | `NRF24L01::Status` | 初始化、收发结果、错误码、芯片状态与统计计数 / Init, TX/RX results, error codes, chip status, and counters |
 
-`tx_topic` 由容量为 4 的 `LibXR::SPSCQueue<TxRequest>` 与 `LibXR::Topic::QueuedSubscriber` 承接，因此只允许**单一逻辑发布者**向该 Topic 发布请求。调用方应等待当前 `request_id` 对应的 `TX_SUCCEEDED`、`TX_FAILED`、`TX_REJECTED` 或 `NOT_READY` 状态后再发送下一帧，避免队列满导致丢包。`rx_topic` 与 `status_topic` 的回调运行在模块工作线程中，应尽快返回。
+`tx_topic` 通过 `LibXR::Topic::Callback` 转发至容量为 4 的 `LibXR::SPSCQueue<TxRequest>`，因此只允许**单一逻辑发布者**向该 Topic 发布请求。调用方应等待当前 `request_id` 对应的 `TX_SUCCEEDED`、`TX_FAILED`、`TX_REJECTED` 或 `NOT_READY` 状态后再发送下一帧，避免队列满导致丢包。`rx_topic` 与 `status_topic` 的回调运行在模块工作线程中，应尽快返回。
 
-`tx_topic` is backed by a 4-slot `LibXR::SPSCQueue<TxRequest>` and `LibXR::Topic::QueuedSubscriber`, so only a **single logical publisher** may publish to it. Callers should wait for `TX_SUCCEEDED`, `TX_FAILED`, `TX_REJECTED`, or `NOT_READY` for the current `request_id` before sending the next frame to avoid queue overflow. Callbacks attached to `rx_topic` and `status_topic` execute in the worker thread and should return promptly.
+`tx_topic` forwards publications through a `LibXR::Topic::Callback` into a 4-slot `LibXR::SPSCQueue<TxRequest>`, so only a **single logical publisher** may publish to it. Callers should wait for `TX_SUCCEEDED`, `TX_FAILED`, `TX_REJECTED`, or `NOT_READY` for the current `request_id` before sending the next frame to avoid queue overflow. Callbacks attached to `rx_topic` and `status_topic` execute in the worker thread and should return promptly.
 
 ## 4. 配置示例 / Configuration Example
 

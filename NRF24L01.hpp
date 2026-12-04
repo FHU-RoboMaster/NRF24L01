@@ -226,7 +226,6 @@ class NRF24L01
         status_topic_(LibXR::Topic::CreateTopic<Status>(
             ValidateTopicName(param.status_topic_name))),
         tx_queue_(TX_QUEUE_CAPACITY),
-        tx_subscriber_(tx_topic_, tx_queue_),
         spi_semaphore_(0),
         spi_operation_(spi_semaphore_, param.spi_timeout_ms)
   {
@@ -234,6 +233,9 @@ class NRF24L01
     ASSERT(param_.spi_timeout_ms > 0U && param_.tx_timeout_ms > 0U);
     ASSERT(param_.recovery_period_ms > 0U && param_.worker_period_ms > 0U);
     ASSERT(param_.task_stack_depth > 0U);
+
+    auto tx_callback = LibXR::Topic::Callback::Create(&NRF24L01::OnTxRequest, this);
+    tx_topic_.RegisterCallback(tx_callback);
 
     thread_.Create(this, ThreadFunc, "nrf24l01", param_.task_stack_depth,
                    param_.thread_priority);
@@ -962,6 +964,12 @@ class NRF24L01
     return true;
   }
 
+  static void OnTxRequest(bool in_isr, NRF24L01* self, const TxRequest& request)
+  {
+    UNUSED(in_isr);
+    (void)self->tx_queue_.Push(request);
+  }
+
   LibXR::SPI& spi_;
   LibXR::GPIO& csn_;
   LibXR::GPIO& ce_;
@@ -971,7 +979,6 @@ class NRF24L01
   LibXR::Topic rx_topic_;
   LibXR::Topic status_topic_;
   LibXR::SPSCQueue<TxRequest> tx_queue_;
-  LibXR::Topic::QueuedSubscriber tx_subscriber_;
   LibXR::Semaphore spi_semaphore_;
   LibXR::SPI::OperationRW spi_operation_;
   LibXR::Thread thread_;
