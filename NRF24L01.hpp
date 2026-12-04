@@ -14,11 +14,13 @@ depends: []
 #include <cstring>
 
 #include "gpio.hpp"
+#include "libxr.hpp"
 #include "libxr_assert.hpp"
 #include "libxr_def.hpp"
+#include "libxr_time.hpp"
 #include "message.hpp"
-#include "queue.hpp"
 #include "semaphore.hpp"
+#include "slot_pool.hpp"
 #include "spi.hpp"
 #include "thread.hpp"
 #include "timebase.hpp"
@@ -30,10 +32,16 @@ depends: []
  *        SPI and CSN/CE GPIO ownership, exposing TX, RX, and status over three
  *        LibXR::Topic channels.
  * @note 实例以及传入的 `spi`、`csn`、`ce` 必须在工作线程运行期间持续有效且由本实例独占。
- *       `tx_topic` 仅支持单一逻辑发布者（底层使用容量为 4 的 `SPSCQueue`）。
+ *       `tx_topic` 启用 `multi_publisher = true` 并由容量为 4 的 `LibXR::SlotPool` 缓冲，
+ *       支持多个任务线程并发 `Publish()`（受 `Topic` 互斥量保护，不可在 ISR 中通过
+ *       `PublishFromCallback()` 发布）。本模块依赖多线程 `LIBXR_SYSTEM`（FreeRTOS /
+ *       ThreadX / Linux），不支持裸机 `LIBXR_SYSTEM=None`。
  *       The instance and bound `spi`, `csn`, and `ce` references must outlive the
- *       worker thread and remain exclusively owned by this instance. `tx_topic`
- *       supports a single logical publisher backed by a 4-slot `SPSCQueue`.
+ *       worker thread and remain exclusively owned by this instance. `tx_topic` uses
+ *       `multi_publisher = true` backed by a 4-slot `LibXR::SlotPool`, supporting
+ *       concurrent task-context `Publish()` calls (do not call `PublishFromCallback()`
+ *       from an ISR). Requires a multi-threaded `LIBXR_SYSTEM` (FreeRTOS, ThreadX, or
+ *       Linux); bare-metal `LIBXR_SYSTEM=None` is not supported.
  */
 class NRF24L01
 {
@@ -44,7 +52,7 @@ class NRF24L01
   static constexpr std::size_t ADDRESS_SIZE = 5;
   /// 允许的最大射频频道号 / Maximum valid RF channel index (2400 + ch MHz)
   static constexpr uint8_t MAX_RF_CHANNEL = 125;
-  /// 发送请求队列容量 / Capacity of the TX request SPSC queue
+  /// 发送请求槽池容量 / Capacity of the TX request SlotPool
   static constexpr std::size_t TX_QUEUE_CAPACITY = 4;
 
   /// 5 字节无线地址类型 / 5-byte radio address type
@@ -219,8 +227,8 @@ class NRF24L01
         csn_(csn),
         ce_(ce),
         param_(param),
-        tx_topic_(
-            LibXR::Topic::CreateTopic<TxRequest>(ValidateTopicName(param.tx_topic_name))),
+        tx_topic_(LibXR::Topic::CreateTopic<TxRequest>(
+            ValidateTopicName(param.tx_topic_name), nullptr, true)),
         rx_topic_(
             LibXR::Topic::CreateTopic<RxFrame>(ValidateTopicName(param.rx_topic_name))),
         status_topic_(LibXR::Topic::CreateTopic<Status>(
@@ -229,16 +237,19 @@ class NRF24L01
         spi_semaphore_(0),
         spi_operation_(spi_semaphore_, param.spi_timeout_ms)
   {
-    ASSERT(param_.rf_channel <= MAX_RF_CHANNEL);
-    ASSERT(param_.spi_timeout_ms > 0U && param_.tx_timeout_ms > 0U);
-    ASSERT(param_.recovery_period_ms > 0U && param_.worker_period_ms > 0U);
-    ASSERT(param_.task_stack_depth > 0U);
+    REQUIRE(std::strcmp(param_.tx_topic_name, param_.rx_topic_name) != 0 &&
+            std::strcmp(param_.tx_topic_name, param_.status_topic_name) != 0 &&
+            std::strcmp(param_.rx_topic_name, param_.status_topic_name) != 0);
+    REQUIRE(param_.rf_channel <= MAX_RF_CHANNEL);
+    REQUIRE(param_.spi_timeout_ms > 0U && param_.tx_timeout_ms > 0U);
+    REQUIRE(param_.recovery_period_ms > 0U && param_.worker_period_ms > 0U);
+    REQUIRE(param_.task_stack_depth > 0U);
 
     auto tx_callback = LibXR::Topic::Callback::Create(&NRF24L01::OnTxRequest, this);
     tx_topic_.RegisterCallback(tx_callback);
 
-    thread_.Create(this, ThreadFunc, "nrf24l01", param_.task_stack_depth,
-                   param_.thread_priority);
+    thread_.Create<NRF24L01*>(this, ThreadFunc, "nrf24l01", param_.task_stack_depth,
+                              param_.thread_priority);
   }
 
   NRF24L01(const NRF24L01&) = delete;
@@ -283,6 +294,16 @@ class NRF24L01
   }
 
   /**
+   * @brief 原子读取因发送槽池已满而丢弃的发送请求数 /
+   *        Atomically read the count of TX requests dropped when the pool is full.
+   * @return 丢弃的发送请求计数 / Dropped TX request count.
+   */
+  [[nodiscard]] uint32_t TxDropped() const
+  {
+    return tx_dropped_.load(std::memory_order_relaxed);
+  }
+
+  /**
    * @brief 编码 `RF_SETUP` 寄存器值 / Encode the `RF_SETUP` register value.
    * @param data_rate 空中通信速率 / Air data rate.
    * @param output_power 射频发射功率 / RF output power.
@@ -304,19 +325,25 @@ class NRF24L01
 
   /**
    * @brief 编码 `SETUP_RETR` 寄存器值 / Encode the `SETUP_RETR` register value.
-   * @param retransmit_delay_us 自动重传间隔（微秒，钳位至 250..4000） /
-   *                            Auto-retransmit delay in us (clamped to 250..4000).
+   * @param retransmit_delay_us 自动重传间隔（微秒，1/2 Mbps 钳位至 250..4000，
+   *                            250 kbps 钳位至 500..4000） /
+   *                            Auto-retransmit delay in us (250..4000 for 1/2 Mbps,
+   *                            500..4000 for 250 kbps).
    * @param retransmit_count 自动重传次数（钳位至 0..15） /
    *                         Auto-retransmit count (clamped to 0..15).
+   * @param data_rate 空中通信速率（用于 250 kbps 最小 ARD 约束） /
+   *                  Air data rate (enforces the 500 us minimum ARD at 250 kbps).
    * @return 寄存器字节值 / Encoded `SETUP_RETR` byte.
    */
   static constexpr uint8_t BuildRetransmit(uint16_t retransmit_delay_us,
-                                           uint8_t retransmit_count)
+                                           uint8_t retransmit_count,
+                                           DataRate data_rate = DataRate::MBPS_2)
   {
+    const uint32_t min_delay = data_rate == DataRate::KBPS_250 ? 500U : 250U;
     uint32_t delay = retransmit_delay_us;
-    if (delay < 250U)
+    if (delay < min_delay)
     {
-      delay = 250U;
+      delay = min_delay;
     }
     if (delay > 4000U)
     {
@@ -332,35 +359,43 @@ class NRF24L01
    * @param retransmit_delay_us 自动重传间隔（微秒） / Auto-retransmit delay in us.
    * @param retransmit_count 自动重传次数 / Auto-retransmit count.
    * @param configured_timeout_ms 配置的最小发送超时（毫秒） / Configured TX timeout (ms).
+   * @param data_rate 空中通信速率（用于 250 kbps 最小 ARD 约束） /
+   *                  Air data rate (enforces the 500 us minimum ARD at 250 kbps).
    * @return 有效发送超时（毫秒） / Effective TX timeout in ms.
    */
   static constexpr uint32_t EffectiveTxTimeoutMs(uint16_t retransmit_delay_us,
                                                  uint8_t retransmit_count,
-                                                 uint32_t configured_timeout_ms)
+                                                 uint32_t configured_timeout_ms,
+                                                 DataRate data_rate = DataRate::MBPS_2)
   {
+    const uint32_t min_delay = data_rate == DataRate::KBPS_250 ? 500U : 250U;
     uint32_t delay = retransmit_delay_us;
-    if (delay < 250U)
+    if (delay < min_delay)
     {
-      delay = 250U;
+      delay = min_delay;
     }
     if (delay > 4000U)
     {
       delay = 4000U;
     }
+    const uint32_t aligned_delay = ((delay + 249U) / 250U) * 250U;
     const uint32_t count = retransmit_count > 15U ? 15U : retransmit_count;
-    const uint32_t required = (delay * count + 2000U * (count + 1U) + 2999U) / 1000U;
+    const uint32_t required =
+        (aligned_delay * count + 2000U * (count + 1U) + 2999U) / 1000U;
     return configured_timeout_ms > required ? configured_timeout_ms : required;
   }
 
   /**
    * @brief 检查芯片 STATUS 字节是否合法 / Validate an NRF24L01 STATUS register byte.
    * @param status 读取到的 STATUS 字节 / Read STATUS register byte.
-   * @return 合法返回 `true`，异常（如总线浮空 `0xFF` 或互斥标志同时置位）返回 `false` /
-   *         `true` if plausible, `false` on floating bus (`0xFF`) or conflicting flags.
+   * @return 合法返回 `true`，异常（如保留位 bit7 置位、非法管道号 `0b110` 或互斥标志
+   *         `MAX_RT|TX_DS` 同时置位）返回 `false` /
+   *         `true` if plausible, `false` on reserved bit 7 set, invalid pipe `0b110`,
+   *         or conflicting `MAX_RT|TX_DS` flags.
    */
   static constexpr bool ValidStatus(uint8_t status)
   {
-    return status != 0xFFU &&
+    return (status & 0x80U) == 0U && (status & 0x0EU) != 0x0CU &&
            (status & (STATUS_MAX_RT | STATUS_TX_DS)) != (STATUS_MAX_RT | STATUS_TX_DS);
   }
 
@@ -400,16 +435,30 @@ class NRF24L01
   static constexpr uint8_t STATUS_TX_DS = 0x20;
   static constexpr uint8_t STATUS_RX_DR = 0x40;
   static constexpr uint8_t FIFO_RX_EMPTY = 0x01;
+  static constexpr uint8_t FIFO_RX_FULL = 0x02;
+  static constexpr uint8_t FIFO_TX_EMPTY = 0x10;
+  static constexpr uint8_t FIFO_TX_FULL = 0x20;
+  static constexpr uint8_t FIFO_RESERVED_MASK = 0x8C;
   static constexpr uint8_t CONFIG_BASE = 0x08;
   static constexpr uint8_t CONFIG_PWR_UP = 0x02;
   static constexpr uint8_t CONFIG_PRIM_RX = 0x01;
+  static constexpr std::size_t MAX_RX_FIFO_DEPTH = 3;
   static constexpr uint32_t MAX_SPI_SPEED_HZ = 10000000U;
   static constexpr uint32_t DEFAULT_HEALTH_CHECK_MS = 1000U;
 
   static const char* ValidateTopicName(const char* topic_name)
   {
-    ASSERT(topic_name != nullptr && topic_name[0] != '\0');
+    REQUIRE(topic_name != nullptr && topic_name[0] != '\0');
     return topic_name;
+  }
+
+  static constexpr bool ValidPrxFifoStatus(uint8_t fifo)
+  {
+    // In PRX idle/receive state TX FIFO is kept empty (TX_EMPTY=1, TX_FULL=0),
+    // reserved bits stay 0, and RX_EMPTY/RX_FULL cannot be set simultaneously.
+    return (fifo & FIFO_RESERVED_MASK) == 0U && (fifo & FIFO_TX_EMPTY) != 0U &&
+           (fifo & FIFO_TX_FULL) == 0U &&
+           (fifo & (FIFO_RX_EMPTY | FIFO_RX_FULL)) != (FIFO_RX_EMPTY | FIFO_RX_FULL);
   }
 
   static void ThreadFunc(NRF24L01* self)
@@ -424,10 +473,10 @@ class NRF24L01
 
   void Step()
   {
-    const uint32_t now = LibXR::Thread::GetTime();
+    const auto now = LibXR::Timebase::GetMilliseconds();
     if (!online_)
     {
-      if (static_cast<uint32_t>(now - last_recovery_ms_) >= param_.recovery_period_ms)
+      if ((now - last_recovery_ms_).ToMillisecond() >= param_.recovery_period_ms)
       {
         last_recovery_ms_ = now;
         Initialize();
@@ -436,15 +485,22 @@ class NRF24L01
       return;
     }
 
-    if (!PollReceive() || ProcessTxRequest())
+    if (!PollReceive() || !online_)
     {
       return;
     }
 
+    ProcessTxRequest();
+    if (!online_)
+    {
+      return;
+    }
+
+    const auto after_io = LibXR::Timebase::GetMilliseconds();
     const uint32_t health_period = param_.health_check_period_ms == 0U
                                        ? DEFAULT_HEALTH_CHECK_MS
                                        : param_.health_check_period_ms;
-    if (static_cast<uint32_t>(now - last_health_check_ms_) >= health_period)
+    if ((after_io - last_health_check_ms_).ToMillisecond() >= health_period)
     {
       const auto result = ValidateConfiguration();
       if (result != LibXR::ErrorCode::OK)
@@ -455,13 +511,13 @@ class NRF24L01
                     result);
         return;
       }
-      last_health_check_ms_ = now;
+      last_health_check_ms_ = after_io;
     }
 
     if (param_.heartbeat_period_ms != 0U &&
-        static_cast<uint32_t>(now - last_heartbeat_ms_) >= param_.heartbeat_period_ms)
+        (after_io - last_heartbeat_ms_).ToMillisecond() >= param_.heartbeat_period_ms)
     {
-      last_heartbeat_ms_ = now;
+      last_heartbeat_ms_ = after_io;
       PublishStatus(Event::HEARTBEAT);
     }
   }
@@ -541,8 +597,8 @@ class NRF24L01
         {EN_AA, 0x01U},
         {EN_RXADDR, 0x01U},
         {SETUP_AW, 0x03U},
-        {SETUP_RETR,
-         BuildRetransmit(param_.retransmit_delay_us, param_.retransmit_count)},
+        {SETUP_RETR, BuildRetransmit(param_.retransmit_delay_us, param_.retransmit_count,
+                                     param_.data_rate)},
         {RF_CH, param_.rf_channel},
         {RF_SETUP, BuildRfSetup(param_.data_rate, param_.output_power)},
         {FEATURE, expected_feature},
@@ -582,7 +638,31 @@ class NRF24L01
                                                           : LibXR::ErrorCode::CHECK_ERR;
   }
 
-  bool ConfigurePayloadMode()
+  LibXR::ErrorCode ConfigureSpi()
+  {
+    const auto prescaler = spi_.CalcPrescaler(MAX_SPI_SPEED_HZ, 0, true);
+    if (prescaler == LibXR::SPI::Prescaler::UNKNOWN)
+    {
+      return LibXR::ErrorCode::NOT_SUPPORT;
+    }
+
+    const uint8_t max_idx = static_cast<uint8_t>(spi_.GetMaxPrescaler());
+    LibXR::ErrorCode result = LibXR::ErrorCode::NOT_SUPPORT;
+    // Step down if the backend rejects DIV_1 (e.g. STM32/CH32/MSPM0 require DIV_2+).
+    for (uint8_t idx = static_cast<uint8_t>(prescaler); idx <= max_idx; ++idx)
+    {
+      result =
+          spi_.SetConfig({LibXR::SPI::ClockPolarity::LOW, LibXR::SPI::ClockPhase::EDGE_1,
+                          static_cast<LibXR::SPI::Prescaler>(idx), false});
+      if (result != LibXR::ErrorCode::NOT_SUPPORT)
+      {
+        return result;
+      }
+    }
+    return result;
+  }
+
+  LibXR::ErrorCode ConfigurePayloadMode()
   {
     const uint8_t feature = param_.payload_mode == PayloadMode::DYNAMIC ? 0x04U : 0x00U;
     const uint8_t dynpd = param_.payload_mode == PayloadMode::DYNAMIC ? 0x01U : 0x00U;
@@ -591,10 +671,14 @@ class NRF24L01
                               : 0x00U;
 
     uint8_t readback = 0;
-    if (WriteRegister(FEATURE, feature) != LibXR::ErrorCode::OK ||
-        ReadRegister(FEATURE, readback) != LibXR::ErrorCode::OK)
+    auto result = WriteRegister(FEATURE, feature);
+    if (result == LibXR::ErrorCode::OK)
     {
-      return false;
+      result = ReadRegister(FEATURE, readback);
+    }
+    if (result != LibXR::ErrorCode::OK)
+    {
+      return result;
     }
 
     // Legacy NRF24L01 (non-plus) chips require ACTIVATE 0x73 before FEATURE becomes
@@ -602,38 +686,74 @@ class NRF24L01
     if (readback != feature && param_.payload_mode == PayloadMode::DYNAMIC)
     {
       const uint8_t magic = 0x73U;
-      if (Transfer(ACTIVATE, {&magic, 1}, {}) != LibXR::ErrorCode::OK ||
-          WriteRegister(FEATURE, feature) != LibXR::ErrorCode::OK ||
-          ReadRegister(FEATURE, readback) != LibXR::ErrorCode::OK)
+      result = Transfer(ACTIVATE, {&magic, 1}, {});
+      if (result == LibXR::ErrorCode::OK)
       {
-        return false;
+        result = WriteRegister(FEATURE, feature);
+      }
+      if (result == LibXR::ErrorCode::OK)
+      {
+        result = ReadRegister(FEATURE, readback);
+      }
+      if (result != LibXR::ErrorCode::OK)
+      {
+        return result;
       }
     }
 
-    return readback == feature && WriteRegister(DYNPD, dynpd) == LibXR::ErrorCode::OK &&
-           WriteRegister(RX_PW_P0, rx_pw) == LibXR::ErrorCode::OK;
+    if (readback != feature)
+    {
+      return LibXR::ErrorCode::CHECK_ERR;
+    }
+
+    result = WriteRegister(DYNPD, dynpd);
+    if (result == LibXR::ErrorCode::OK)
+    {
+      result = WriteRegister(RX_PW_P0, rx_pw);
+    }
+    return result;
   }
 
-  bool SetMode(uint8_t config, bool ce_high)
+  LibXR::ErrorCode PowerUpToPrx(uint8_t prx_config)
   {
     ce_.Write(false);
-    if (WriteRegister(CONFIG, config) != LibXR::ErrorCode::OK)
+    const auto result = WriteRegister(CONFIG, prx_config);
+    if (result != LibXR::ErrorCode::OK)
     {
-      return false;
+      return result;
     }
-    if (ce_high)
+    // Datasheet Tpd2stby <= 1.5 ms when powering up into standby; sleep instead of
+    // busy-waiting.
+    LibXR::Thread::Sleep(2U);
+    ce_.Write(true);
+    return LibXR::ErrorCode::OK;
+  }
+
+  LibXR::ErrorCode EnterPrx(uint8_t prx_config)
+  {
+    ce_.Write(false);
+    const auto result = WriteRegister(CONFIG, prx_config);
+    if (result != LibXR::ErrorCode::OK)
     {
-      // Datasheet Tpd2stby <= 1.5 ms when powering up into standby/RX.
-      LibXR::Timebase::DelayMicroseconds(1500U);
+      return result;
     }
     ce_.Write(true);
-    if (!ce_high)
+    return LibXR::ErrorCode::OK;
+  }
+
+  LibXR::ErrorCode PulsePtx(uint8_t ptx_config)
+  {
+    ce_.Write(false);
+    const auto result = WriteRegister(CONFIG, ptx_config);
+    if (result != LibXR::ErrorCode::OK)
     {
-      // Datasheet Thce >= 10 us pulse to launch PTX transmission.
-      LibXR::Timebase::DelayMicroseconds(15U);
-      ce_.Write(false);
+      return result;
     }
-    return true;
+    ce_.Write(true);
+    // Datasheet Thce >= 10 us pulse to launch PTX transmission.
+    LibXR::Timebase::DelayMicroseconds(15U);
+    ce_.Write(false);
+    return LibXR::ErrorCode::OK;
   }
 
   bool Initialize()
@@ -641,9 +761,7 @@ class NRF24L01
     online_ = false;
     hardware_configured_ = false;
 
-    auto result =
-        spi_.SetConfig({LibXR::SPI::ClockPolarity::LOW, LibXR::SPI::ClockPhase::EDGE_1,
-                        spi_.CalcPrescaler(MAX_SPI_SPEED_HZ, 0, true), false});
+    auto result = ConfigureSpi();
     if (result == LibXR::ErrorCode::OK)
     {
       result = csn_.SetConfig(
@@ -669,41 +787,62 @@ class NRF24L01
         {EN_AA, 0x01U},
         {EN_RXADDR, 0x01U},
         {SETUP_AW, 0x03U},
-        {SETUP_RETR,
-         BuildRetransmit(param_.retransmit_delay_us, param_.retransmit_count)},
+        {SETUP_RETR, BuildRetransmit(param_.retransmit_delay_us, param_.retransmit_count,
+                                     param_.data_rate)},
         {RF_CH, param_.rf_channel},
         {RF_SETUP, BuildRfSetup(param_.data_rate, param_.output_power)},
     };
     for (const auto& item : setup)
     {
-      if (WriteRegister(item[0], item[1]) != LibXR::ErrorCode::OK)
+      result = WriteRegister(item[0], item[1]);
+      if (result != LibXR::ErrorCode::OK)
       {
-        MarkOffline(DriverError::INIT_FAILED, LibXR::ErrorCode::FAILED);
+        MarkOffline(DriverError::INIT_FAILED, result);
         return false;
       }
     }
 
     const uint8_t prx_config =
         static_cast<uint8_t>(CONFIG_BASE | CONFIG_PWR_UP | CONFIG_PRIM_RX);
-    if (!ConfigurePayloadMode() ||
-        WriteRegisters(RX_ADDR_P0, {param_.rx_address.data(), ADDRESS_SIZE}) !=
-            LibXR::ErrorCode::OK ||
-        WriteRegisters(TX_ADDR, {param_.tx_address.data(), ADDRESS_SIZE}) !=
-            LibXR::ErrorCode::OK ||
-        CommandOnly(FLUSH_TX) != LibXR::ErrorCode::OK ||
-        CommandOnly(FLUSH_RX) != LibXR::ErrorCode::OK ||
-        WriteRegister(STATUS, STATUS_RX_DR | STATUS_TX_DS | STATUS_MAX_RT) !=
-            LibXR::ErrorCode::OK ||
-        !SetMode(prx_config, true) || ValidateConfiguration() != LibXR::ErrorCode::OK)
+    result = ConfigurePayloadMode();
+    if (result == LibXR::ErrorCode::OK)
     {
-      MarkOffline(DriverError::INIT_FAILED, LibXR::ErrorCode::FAILED);
+      result = WriteRegisters(RX_ADDR_P0, {param_.rx_address.data(), ADDRESS_SIZE});
+    }
+    if (result == LibXR::ErrorCode::OK)
+    {
+      result = WriteRegisters(TX_ADDR, {param_.tx_address.data(), ADDRESS_SIZE});
+    }
+    if (result == LibXR::ErrorCode::OK)
+    {
+      result = CommandOnly(FLUSH_TX);
+    }
+    if (result == LibXR::ErrorCode::OK)
+    {
+      result = CommandOnly(FLUSH_RX);
+    }
+    if (result == LibXR::ErrorCode::OK)
+    {
+      result = WriteRegister(STATUS, STATUS_RX_DR | STATUS_TX_DS | STATUS_MAX_RT);
+    }
+    if (result == LibXR::ErrorCode::OK)
+    {
+      result = PowerUpToPrx(prx_config);
+    }
+    if (result == LibXR::ErrorCode::OK)
+    {
+      result = ValidateConfiguration();
+    }
+    if (result != LibXR::ErrorCode::OK)
+    {
+      MarkOffline(DriverError::INIT_FAILED, result);
       return false;
     }
 
     online_ = true;
     last_error_ = DriverError::NONE;
     consecutive_errors_ = 0;
-    last_heartbeat_ms_ = LibXR::Thread::GetTime();
+    last_heartbeat_ms_ = LibXR::Timebase::GetMilliseconds();
     last_health_check_ms_ = last_heartbeat_ms_;
     PublishStatus(Event::INITIALIZED);
     return true;
@@ -730,7 +869,7 @@ class NRF24L01
     }
     last_error_ = error;
     ++consecutive_errors_;
-    last_recovery_ms_ = LibXR::Thread::GetTime();
+    last_recovery_ms_ = LibXR::Timebase::GetMilliseconds();
     PublishStatus(Event::INITIALIZATION_FAILED, error, code, status);
   }
 
@@ -745,84 +884,111 @@ class NRF24L01
     last_error_ = error;
     ++consecutive_errors_;
     ++tx_failed_;
-    last_recovery_ms_ = LibXR::Thread::GetTime();
+    last_recovery_ms_ = LibXR::Timebase::GetMilliseconds();
     PublishStatus(Event::TX_FAILED, error, code, status, request.request_id);
   }
 
   bool PollReceive()
   {
-    uint8_t status = 0;
-    auto result = Transfer(NOP, {}, {}, &status);
-    if (result != LibXR::ErrorCode::OK)
+    bool received_any = false;
+    for (std::size_t count = 0; count < MAX_RX_FIFO_DEPTH; ++count)
     {
-      MarkOffline(DriverError::SPI, result);
-      return false;
-    }
-    if (!ValidStatus(status))
-    {
-      MarkOffline(DriverError::INVALID_DEVICE_STATUS, LibXR::ErrorCode::STATE_ERR,
-                  status);
-      return false;
-    }
-
-    uint8_t fifo = FIFO_RX_EMPTY;
-    result = ReadRegister(FIFO_STATUS, fifo);
-    if (result != LibXR::ErrorCode::OK)
-    {
-      MarkOffline(DriverError::SPI, result, status);
-      return false;
-    }
-    if ((status & STATUS_RX_DR) == 0U && (fifo & FIFO_RX_EMPTY) != 0U)
-    {
-      return true;
-    }
-
-    uint8_t length = static_cast<uint8_t>(MAX_PAYLOAD_SIZE);
-    if (param_.payload_mode == PayloadMode::DYNAMIC)
-    {
-      result = Transfer(R_RX_PL_WID, {}, {&length, 1});
-    }
-    if (result != LibXR::ErrorCode::OK)
-    {
-      MarkOffline(DriverError::SPI, result, status);
-      return false;
-    }
-
-    if (length == 0U || length > MAX_PAYLOAD_SIZE)
-    {
-      result = CommandOnly(FLUSH_RX);
-      if (result == LibXR::ErrorCode::OK)
+      uint8_t status = 0;
+      auto result = Transfer(NOP, {}, {}, &status);
+      if (result != LibXR::ErrorCode::OK)
       {
-        result = WriteRegister(STATUS, STATUS_RX_DR);
+        MarkOffline(DriverError::SPI, result);
+        return false;
       }
+      if (!ValidStatus(status))
+      {
+        MarkOffline(DriverError::INVALID_DEVICE_STATUS, LibXR::ErrorCode::STATE_ERR,
+                    status);
+        return false;
+      }
+
+      uint8_t fifo = FIFO_RX_EMPTY;
+      result = ReadRegister(FIFO_STATUS, fifo);
       if (result != LibXR::ErrorCode::OK)
       {
         MarkOffline(DriverError::SPI, result, status);
         return false;
       }
-      last_error_ = DriverError::INVALID_RX_WIDTH;
-      ++consecutive_errors_;
-      PublishStatus(Event::RX_REJECTED, last_error_, LibXR::ErrorCode::SIZE_ERR, status);
-      return false;
+      if (!ValidPrxFifoStatus(fifo))
+      {
+        MarkOffline(DriverError::INVALID_DEVICE_STATUS, LibXR::ErrorCode::STATE_ERR,
+                    status);
+        return false;
+      }
+      if ((fifo & FIFO_RX_EMPTY) != 0U)
+      {
+        if ((status & STATUS_RX_DR) != 0U)
+        {
+          result = WriteRegister(STATUS, STATUS_RX_DR);
+          if (result != LibXR::ErrorCode::OK)
+          {
+            MarkOffline(DriverError::SPI, result, status);
+            return false;
+          }
+        }
+        return true;
+      }
+
+      uint8_t length = static_cast<uint8_t>(MAX_PAYLOAD_SIZE);
+      if (param_.payload_mode == PayloadMode::DYNAMIC)
+      {
+        result = Transfer(R_RX_PL_WID, {}, {&length, 1});
+        if (result != LibXR::ErrorCode::OK)
+        {
+          MarkOffline(DriverError::SPI, result, status);
+          return false;
+        }
+      }
+
+      if (length == 0U || length > MAX_PAYLOAD_SIZE)
+      {
+        result = CommandOnly(FLUSH_RX);
+        if (result == LibXR::ErrorCode::OK)
+        {
+          result = WriteRegister(STATUS, STATUS_RX_DR);
+        }
+        if (result != LibXR::ErrorCode::OK)
+        {
+          MarkOffline(DriverError::SPI, result, status);
+          return false;
+        }
+        last_error_ = DriverError::INVALID_RX_WIDTH;
+        ++consecutive_errors_;
+        PublishStatus(Event::RX_REJECTED, last_error_, LibXR::ErrorCode::SIZE_ERR,
+                      status);
+        return true;
+      }
+
+      RxFrame frame{rx_sequence_++, length, {}};
+      result = Transfer(R_RX_PAYLOAD, {}, {frame.data.data(), length});
+      if (result != LibXR::ErrorCode::OK)
+      {
+        MarkOffline(DriverError::SPI, result, status);
+        return false;
+      }
+
+      received_any = true;
+      ++rx_count_;
+      last_error_ = DriverError::NONE;
+      consecutive_errors_ = 0;
+      rx_topic_.Publish(frame);
+      PublishStatus(Event::RX_RECEIVED);
     }
 
-    RxFrame frame{rx_sequence_++, length, {}};
-    result = Transfer(R_RX_PAYLOAD, {}, {frame.data.data(), length});
-    if (result == LibXR::ErrorCode::OK)
+    if (received_any)
     {
-      result = WriteRegister(STATUS, STATUS_RX_DR);
+      const auto result = WriteRegister(STATUS, STATUS_RX_DR);
+      if (result != LibXR::ErrorCode::OK)
+      {
+        MarkOffline(DriverError::SPI, result);
+        return false;
+      }
     }
-    if (result != LibXR::ErrorCode::OK)
-    {
-      MarkOffline(DriverError::SPI, result, status);
-      return false;
-    }
-
-    ++rx_count_;
-    last_error_ = DriverError::NONE;
-    consecutive_errors_ = 0;
-    rx_topic_.Publish(frame);
-    PublishStatus(Event::RX_RECEIVED);
     return true;
   }
 
@@ -845,25 +1011,37 @@ class NRF24L01
         param_.payload_mode == PayloadMode::FIXED_32 ? MAX_PAYLOAD_SIZE : request.length;
     const uint8_t ptx_config = static_cast<uint8_t>(CONFIG_BASE | CONFIG_PWR_UP);
 
-    if (WriteRegister(STATUS, STATUS_MAX_RT | STATUS_TX_DS) != LibXR::ErrorCode::OK ||
-        WriteRegisters(TX_ADDR, {param_.tx_address.data(), ADDRESS_SIZE}) !=
-            LibXR::ErrorCode::OK ||
-        WriteRegisters(RX_ADDR_P0, {param_.tx_address.data(), ADDRESS_SIZE}) !=
-            LibXR::ErrorCode::OK ||
-        Transfer(W_TX_PAYLOAD, {payload.data(), length}, {}) != LibXR::ErrorCode::OK ||
-        !SetMode(ptx_config, false))
+    auto step = WriteRegister(STATUS, STATUS_MAX_RT | STATUS_TX_DS);
+    if (step == LibXR::ErrorCode::OK)
     {
-      MarkTxOffline(request, DriverError::SPI, LibXR::ErrorCode::FAILED);
+      step = WriteRegisters(TX_ADDR, {param_.tx_address.data(), ADDRESS_SIZE});
+    }
+    if (step == LibXR::ErrorCode::OK)
+    {
+      step = WriteRegisters(RX_ADDR_P0, {param_.tx_address.data(), ADDRESS_SIZE});
+    }
+    if (step == LibXR::ErrorCode::OK)
+    {
+      step = Transfer(W_TX_PAYLOAD, {payload.data(), length}, {});
+    }
+    if (step == LibXR::ErrorCode::OK)
+    {
+      step = PulsePtx(ptx_config);
+    }
+    if (step != LibXR::ErrorCode::OK)
+    {
+      MarkTxOffline(request, DriverError::SPI, step);
       return;
     }
 
     uint8_t status = 0;
-    const uint32_t start = LibXR::Thread::GetTime();
-    const uint32_t timeout_ms = EffectiveTxTimeoutMs(
-        param_.retransmit_delay_us, param_.retransmit_count, param_.tx_timeout_ms);
+    const auto start = LibXR::Timebase::GetMilliseconds();
+    const uint32_t timeout_ms =
+        EffectiveTxTimeoutMs(param_.retransmit_delay_us, param_.retransmit_count,
+                             param_.tx_timeout_ms, param_.data_rate);
     DriverError result = DriverError::TX_TIMEOUT;
 
-    while (static_cast<uint32_t>(LibXR::Thread::GetTime() - start) < timeout_ms)
+    while ((LibXR::Timebase::GetMilliseconds() - start).ToMillisecond() < timeout_ms)
     {
       const auto transfer = Transfer(NOP, {}, {}, &status);
       if (transfer != LibXR::ErrorCode::OK || !ValidStatus(status))
@@ -886,7 +1064,14 @@ class NRF24L01
         result = DriverError::MAX_RETRIES;
         break;
       }
-      LibXR::Thread::Yield();
+      if ((LibXR::Timebase::GetMilliseconds() - start).ToMillisecond() == 0U)
+      {
+        LibXR::Thread::Yield();
+      }
+      else
+      {
+        LibXR::Thread::Sleep(1U);
+      }
     }
 
     if (result == DriverError::TX_TIMEOUT)
@@ -914,11 +1099,13 @@ class NRF24L01
     }
     const uint8_t prx_config =
         static_cast<uint8_t>(CONFIG_BASE | CONFIG_PWR_UP | CONFIG_PRIM_RX);
-    if (cleanup != LibXR::ErrorCode::OK || !SetMode(prx_config, true))
+    if (cleanup == LibXR::ErrorCode::OK)
     {
-      MarkTxOffline(request, DriverError::SPI,
-                    cleanup == LibXR::ErrorCode::OK ? LibXR::ErrorCode::FAILED : cleanup,
-                    status);
+      cleanup = EnterPrx(prx_config);
+    }
+    if (cleanup != LibXR::ErrorCode::OK)
+    {
+      MarkTxOffline(request, DriverError::SPI, cleanup, status);
       return;
     }
 
@@ -944,7 +1131,7 @@ class NRF24L01
   bool ProcessTxRequest()
   {
     TxRequest request{};
-    if (tx_queue_.Pop(request) != LibXR::ErrorCode::OK)
+    if (tx_queue_.Get(request) != LibXR::ErrorCode::OK)
     {
       return false;
     }
@@ -967,7 +1154,10 @@ class NRF24L01
   static void OnTxRequest(bool in_isr, NRF24L01* self, const TxRequest& request)
   {
     UNUSED(in_isr);
-    (void)self->tx_queue_.Push(request);
+    if (self->tx_queue_.Put(request) != LibXR::ErrorCode::OK)
+    {
+      self->tx_dropped_.fetch_add(1U, std::memory_order_relaxed);
+    }
   }
 
   LibXR::SPI& spi_;
@@ -978,7 +1168,7 @@ class NRF24L01
   LibXR::Topic tx_topic_;
   LibXR::Topic rx_topic_;
   LibXR::Topic status_topic_;
-  LibXR::SPSCQueue<TxRequest> tx_queue_;
+  LibXR::SlotPool<TxRequest> tx_queue_;
   LibXR::Semaphore spi_semaphore_;
   LibXR::SPI::OperationRW spi_operation_;
   LibXR::Thread thread_;
@@ -990,13 +1180,14 @@ class NRF24L01
   DriverError last_error_ = DriverError::NONE;
   std::atomic<uint32_t> online_snapshot_{0U};
   std::atomic<uint32_t> error_snapshot_{static_cast<uint32_t>(DriverError::NONE)};
+  std::atomic<uint32_t> tx_dropped_{0U};
   uint32_t consecutive_errors_ = 0;
   uint32_t tx_success_ = 0;
   uint32_t tx_failed_ = 0;
   uint32_t rx_count_ = 0;
   uint32_t rx_sequence_ = 0;
   uint32_t status_sequence_ = 0;
-  uint32_t last_recovery_ms_ = 0;
-  uint32_t last_heartbeat_ms_ = 0;
-  uint32_t last_health_check_ms_ = 0;
+  LibXR::MillisecondTimestamp last_recovery_ms_{0U};
+  LibXR::MillisecondTimestamp last_heartbeat_ms_{0U};
+  LibXR::MillisecondTimestamp last_health_check_ms_{0U};
 };
